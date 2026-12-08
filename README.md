@@ -95,6 +95,32 @@ payload and let the client sort, don't rely on arrival order.
 }
 ```
 
+### Connected players
+
+All three endpoints are `GET` and need the header
+`Authorization: Bearer SERVER_TOKEN`. They answer `401` for a missing token,
+`403` for an invalid server token and `503` when the token check fails.
+
+* `GET /players/count` returns the number of distinct connected players and
+  the total number of their websocket connections:
+
+```json
+{ "players": 2, "connections": 3 }
+```
+
+* `GET /players` returns the sorted ids of the connected players:
+
+```json
+{ "players": ["1", "7"] }
+```
+
+* `GET /players/connected?player_id=7` tells whether that player has at least
+  one websocket connection (`400` when `player_id` is missing):
+
+```json
+{ "player_id": "7", "connected": true }
+```
+
 ### Metrics
 
 * `GET /metrics` (Prometheus format)

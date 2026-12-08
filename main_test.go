@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -351,4 +352,168 @@ func TestValidateToken(t *testing.T) {
 	if _, err := validateToken("good-player", false); err != nil {
 		t.Errorf("expired-but-present row should still validate, got err=%v", err)
 	}
+}
+
+// useTokenDB points the global db at a fresh sqlite database holding one
+// server token ("good-server") and one player token ("good-player"), and
+// returns a func that restores the previous db.
+func useTokenDB(t *testing.T) func() {
+	t.Helper()
+	dsn := "file:" + filepath.Join(t.TempDir(), "test.db") + "?cache=shared"
+
+	origDB := db
+	var err error
+	db, err = sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	if _, err := db.Exec(`CREATE TABLE ws_token (
+		token TEXT PRIMARY KEY, player_id INTEGER, subject_id TEXT,
+		is_server INTEGER NOT NULL, expires_at DATETIME NOT NULL)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO ws_token (token, player_id, subject_id, is_server, expires_at)
+		VALUES ('good-player', 7, 'p7', 0, '2099-01-01 00:00:00'),
+		       ('good-server', NULL, 's1', 1, '2099-01-01 00:00:00')`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	return func() {
+		db.Close()
+		db = origDB
+	}
+}
+
+// setPlayers replaces the global players map and returns a func that
+// restores the previous one.
+func setPlayers(m map[string]map[*websocket.Conn]*wsConnection) func() {
+	mu.Lock()
+	orig := players
+	players = m
+	mu.Unlock()
+	return func() {
+		mu.Lock()
+		players = orig
+		mu.Unlock()
+	}
+}
+
+// getWithToken runs handler against GET target with the given Authorization
+// header value ("" means no header) and returns the recorder.
+func getWithToken(handler http.HandlerFunc, target, auth string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	if auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	return rec
+}
+
+func TestPlayersEndpoints_Auth(t *testing.T) {
+	defer useTokenDB(t)()
+	defer setPlayers(map[string]map[*websocket.Conn]*wsConnection{})()
+
+	handlers := map[string]http.HandlerFunc{
+		"/players/count":                 playersCountHandler,
+		"/players":                       playersListHandler,
+		"/players/connected?player_id=1": playerConnectedHandler,
+	}
+	for target, h := range handlers {
+		if rec := getWithToken(h, target, ""); rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s without header: got %d, want 401", target, rec.Code)
+		}
+		if rec := getWithToken(h, target, "Bearer nonexistent"); rec.Code != http.StatusForbidden {
+			t.Errorf("%s with unknown token: got %d, want 403", target, rec.Code)
+		}
+		if rec := getWithToken(h, target, "Bearer good-player"); rec.Code != http.StatusForbidden {
+			t.Errorf("%s with player token: got %d, want 403", target, rec.Code)
+		}
+		if rec := getWithToken(h, target, "Bearer good-server"); rec.Code != http.StatusOK {
+			t.Errorf("%s with server token: got %d, want 200", target, rec.Code)
+		}
+	}
+}
+
+func TestPlayersCountHandler(t *testing.T) {
+	defer useTokenDB(t)()
+
+	defer setPlayers(map[string]map[*websocket.Conn]*wsConnection{})()
+	rec := getWithToken(playersCountHandler, "/players/count", "Bearer good-server")
+	var got map[string]int
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode %q: %v", rec.Body.String(), err)
+	}
+	if got["players"] != 0 || got["connections"] != 0 {
+		t.Errorf("empty: got %v, want players=0 connections=0", got)
+	}
+
+	setPlayers(map[string]map[*websocket.Conn]*wsConnection{
+		"1": {&websocket.Conn{}: {}, &websocket.Conn{}: {}},
+		"7": {&websocket.Conn{}: {}},
+	})
+	rec = getWithToken(playersCountHandler, "/players/count", "Bearer good-server")
+	got = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode %q: %v", rec.Body.String(), err)
+	}
+	if got["players"] != 2 || got["connections"] != 3 {
+		t.Errorf("got %v, want players=2 connections=3", got)
+	}
+}
+
+func TestPlayersListHandler(t *testing.T) {
+	defer useTokenDB(t)()
+
+	defer setPlayers(map[string]map[*websocket.Conn]*wsConnection{})()
+	rec := getWithToken(playersListHandler, "/players", "Bearer good-server")
+	if body := rec.Body.String(); body != "{\"players\":[]}\n" {
+		t.Errorf("empty: got %q, want {\"players\":[]}", body)
+	}
+
+	setPlayers(map[string]map[*websocket.Conn]*wsConnection{
+		"7": {&websocket.Conn{}: {}},
+		"1": {&websocket.Conn{}: {}, &websocket.Conn{}: {}},
+	})
+	rec = getWithToken(playersListHandler, "/players", "Bearer good-server")
+	var got map[string][]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode %q: %v", rec.Body.String(), err)
+	}
+	if len(got["players"]) != 2 || got["players"][0] != "1" || got["players"][1] != "7" {
+		t.Errorf("got %v, want [1 7]", got["players"])
+	}
+}
+
+func TestPlayerConnectedHandler(t *testing.T) {
+	defer useTokenDB(t)()
+	defer setPlayers(map[string]map[*websocket.Conn]*wsConnection{
+		"7": {&websocket.Conn{}: {}},
+	})()
+
+	check := func(target string, wantCode int, wantID string, wantConnected bool) {
+		t.Helper()
+		rec := getWithToken(playerConnectedHandler, target, "Bearer good-server")
+		if rec.Code != wantCode {
+			t.Fatalf("%s: got %d, want %d", target, rec.Code, wantCode)
+		}
+		if wantCode != http.StatusOK {
+			return
+		}
+		var got struct {
+			PlayerID  string `json:"player_id"`
+			Connected bool   `json:"connected"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode %q: %v", rec.Body.String(), err)
+		}
+		if got.PlayerID != wantID || got.Connected != wantConnected {
+			t.Errorf("%s: got %+v, want player_id=%s connected=%v", target, got, wantID, wantConnected)
+		}
+	}
+
+	check("/players/connected?player_id=7", http.StatusOK, "7", true)
+	check("/players/connected?player_id=8", http.StatusOK, "8", false)
+	check("/players/connected", http.StatusBadRequest, "", false)
 }

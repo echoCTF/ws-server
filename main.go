@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -975,12 +976,100 @@ func startOfflineMessageCleanup(stopCh <-chan struct{}) {
 	}()
 }
 
+// requireServerToken checks the "Authorization: Bearer" server token. On
+// failure it writes the error response itself and returns false, so the
+// caller only has to return.
+func requireServerToken(w http.ResponseWriter, r *http.Request) bool {
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		http.Error(w, "missing token", http.StatusUnauthorized)
+		return false
+	}
+
+	if _, err := validateToken(auth[7:], true); err != nil {
+		if errors.Is(err, ErrTokenNotFound) {
+			http.Error(w, "invalid server token", http.StatusForbidden)
+		} else {
+			http.Error(w, "token check failed", http.StatusServiceUnavailable)
+		}
+		return false
+	}
+	return true
+}
+
+// writeJSONResponse writes v as a 200 OK JSON body.
+func writeJSONResponse(w http.ResponseWriter, v interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// playersCountHandler reports how many distinct players are connected and
+// how many websocket connections they hold in total.
+func playersCountHandler(w http.ResponseWriter, r *http.Request) {
+	if !requireServerToken(w, r) {
+		return
+	}
+
+	mu.Lock()
+	numPlayers := len(players)
+	numConns := 0
+	for _, conns := range players {
+		numConns += len(conns)
+	}
+	mu.Unlock()
+
+	writeJSONResponse(w, map[string]int{"players": numPlayers, "connections": numConns})
+}
+
+// playersListHandler lists the ids of the players that currently have at
+// least one websocket connection, sorted.
+func playersListHandler(w http.ResponseWriter, r *http.Request) {
+	if !requireServerToken(w, r) {
+		return
+	}
+
+	mu.Lock()
+	ids := make([]string, 0, len(players))
+	for id, conns := range players {
+		if len(conns) > 0 {
+			ids = append(ids, id)
+		}
+	}
+	mu.Unlock()
+
+	sort.Strings(ids)
+	writeJSONResponse(w, map[string][]string{"players": ids})
+}
+
+// playerConnectedHandler answers whether the player given in the player_id
+// query parameter currently has at least one websocket connection.
+func playerConnectedHandler(w http.ResponseWriter, r *http.Request) {
+	if !requireServerToken(w, r) {
+		return
+	}
+
+	playerID := r.URL.Query().Get("player_id")
+	if playerID == "" {
+		http.Error(w, "missing player_id", http.StatusBadRequest)
+		return
+	}
+
+	mu.Lock()
+	connected := len(players[playerID]) > 0
+	mu.Unlock()
+
+	writeJSONResponse(w, map[string]interface{}{"player_id": playerID, "connected": connected})
+}
+
 // buildServer constructs and returns the HTTP server and its ServeMux with all routes registered.
 func buildServer() *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", wsHandler)
 	mux.HandleFunc("/publish", publishHandler)
 	mux.HandleFunc("/broadcast", broadcastHandler)
+	mux.HandleFunc("/players/count", playersCountHandler)
+	mux.HandleFunc("/players/connected", playerConnectedHandler)
+	mux.HandleFunc("/players", playersListHandler)
 	mux.Handle("/metrics", promhttp.Handler())
 
 	return &http.Server{

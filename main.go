@@ -37,6 +37,7 @@ var (
 	allowedOrigins             []string
 	pongWait                   = 60 * time.Second
 	pingPeriod                 = 30 * time.Second
+	writeWait                  = 5 * time.Second
 	offlineTTL                 time.Duration
 	maxQueuedMessagesPerPlayer int
 	maxConnectionsPerPlayer    int
@@ -83,16 +84,24 @@ type wsConnection struct {
 // writeJSON serializes a JSON write against any other writer on this conn.
 // Gorilla requires at most one concurrent writer per connection for all
 // write methods except WriteControl and Close.
+// A client that does not read within writeWait gets disconnected, closing the
+// conn ends its read loop, which unregisters it.
 func (wc *wsConnection) writeJSON(v interface{}) error {
 	wc.mu.Lock()
 	defer wc.mu.Unlock()
-	return wc.conn.WriteJSON(v)
+	_ = wc.conn.SetWriteDeadline(time.Now().Add(writeWait))
+	err := wc.conn.WriteJSON(v)
+	if err != nil {
+		_ = wc.conn.Close()
+	}
+	return err
 }
 
 // writeClose sends a close frame, serialized against other writers.
 func (wc *wsConnection) writeClose(code int, reason string) error {
 	wc.mu.Lock()
 	defer wc.mu.Unlock()
+	_ = wc.conn.SetWriteDeadline(time.Now().Add(writeWait))
 	return wc.conn.WriteMessage(
 		websocket.CloseMessage,
 		websocket.FormatCloseMessage(code, reason),
@@ -453,6 +462,16 @@ func unregisterConnection(playerID string, c *websocket.Conn) {
 	connections.Dec()
 }
 
+// playerConnections returns the connections of a player, so that they can be
+// written to after mu is released. The caller must hold mu.
+func playerConnections(playerID string) []*wsConnection {
+	conns := make([]*wsConnection, 0, len(players[playerID]))
+	for _, wc := range players[playerID] {
+		conns = append(conns, wc)
+	}
+	return conns
+}
+
 // closeAllConnections closes all active websocket connections for all players.
 // Typically used during server shutdown.
 func closeAllConnections() {
@@ -466,28 +485,28 @@ func closeAllConnections() {
 }
 
 // flushPendingMessages sends any queued offline messages to a newly connected websocket.
-// Messages older than offlineTTL are ignored and removed.
+// Messages older than offlineTTL are ignored and removed. The messages are sent
+// without holding pendingMu, so that a slow client does not block the others.
 func flushPendingMessages(playerID string, wc *wsConnection) {
 	pendingMu.Lock()
 	msgs := pendingMessages[playerID]
-	if len(msgs) > 0 {
-		for _, pm := range msgs {
-			if time.Since(pm.timestamp) <= offlineTTL {
-				_ = wc.writeJSON(pm.msg)
-				messagesDelivered.Inc()
-				logrus.WithFields(logrus.Fields{
-					fieldEvent:    eventWSDeliver,
-					fieldReason:   "offline_flush",
-					fieldPlayerID: playerID,
-					fieldAppEvent: pm.msg.Event,
-					"queued_at":   pm.timestamp,
-					"age_ms":      time.Since(pm.timestamp).Milliseconds(),
-				}).Info("Delivered queued WS message")
-			}
-		}
-		delete(pendingMessages, playerID)
-	}
+	delete(pendingMessages, playerID)
 	pendingMu.Unlock()
+
+	for _, pm := range msgs {
+		if time.Since(pm.timestamp) <= offlineTTL {
+			_ = wc.writeJSON(pm.msg)
+			messagesDelivered.Inc()
+			logrus.WithFields(logrus.Fields{
+				fieldEvent:    eventWSDeliver,
+				fieldReason:   "offline_flush",
+				fieldPlayerID: playerID,
+				fieldAppEvent: pm.msg.Event,
+				"queued_at":   pm.timestamp,
+				"age_ms":      time.Since(pm.timestamp).Milliseconds(),
+			}).Info("Delivered queued WS message")
+		}
+	}
 }
 
 // wsHandler handles incoming websocket upgrade requests from clients.
@@ -824,7 +843,7 @@ func publishHandler(w http.ResponseWriter, r *http.Request) {
 	wsMsg := WSMessage{Event: msg.Event, Payload: msg.Payload}
 
 	mu.Lock()
-	conns := players[msg.PlayerID]
+	conns := playerConnections(msg.PlayerID)
 	numConns := len(conns)
 
 	if numConns == 0 {
@@ -850,7 +869,10 @@ func publishHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		pendingMessages[msg.PlayerID] = append(queue, pendingMessage{msg: wsMsg, timestamp: time.Now()})
 		pendingMu.Unlock()
-	} else {
+	}
+	mu.Unlock()
+
+	if numConns > 0 {
 		for _, wc := range conns {
 			_ = wc.writeJSON(wsMsg)
 			messagesDelivered.Inc()
@@ -864,7 +886,6 @@ func publishHandler(w http.ResponseWriter, r *http.Request) {
 			"connections":  numConns,
 		}).Info("Message delivered to player")
 	}
-	mu.Unlock()
 
 	messagesPublished.Inc()
 	w.WriteHeader(http.StatusOK)
@@ -899,16 +920,25 @@ func broadcastHandler(w http.ResponseWriter, r *http.Request) {
 
 	wsMsg := WSMessage{Event: req.Event, Payload: req.Payload}
 
+	var targets []*wsConnection
 	mu.Lock()
-	defer mu.Unlock()
+	if req.PlayerID != nil {
+		targets = playerConnections(*req.PlayerID)
+	} else {
+		for playerID := range players {
+			targets = append(targets, playerConnections(playerID)...)
+		}
+	}
+	mu.Unlock()
 
 	delivered := 0
+	for _, wc := range targets {
+		_ = wc.writeJSON(wsMsg)
+		messagesDelivered.Inc()
+		delivered++
+	}
+
 	if req.PlayerID != nil {
-		for _, wc := range players[*req.PlayerID] {
-			_ = wc.writeJSON(wsMsg)
-			messagesDelivered.Inc()
-			delivered++
-		}
 		logrus.WithFields(logrus.Fields{
 			fieldEvent:     eventWSDeliver,
 			fieldReason:    "broadcast_player",
@@ -918,13 +948,6 @@ func broadcastHandler(w http.ResponseWriter, r *http.Request) {
 			"delivered":    delivered,
 		}).Info("Broadcast delivered to player")
 	} else {
-		for _, conns := range players {
-			for _, wc := range conns {
-				_ = wc.writeJSON(wsMsg)
-				messagesDelivered.Inc()
-				delivered++
-			}
-		}
 		logrus.WithFields(logrus.Fields{
 			fieldEvent:     eventWSDeliver,
 			fieldReason:    "broadcast_all",
@@ -1181,6 +1204,7 @@ func revalidateOnce() {
 
 	// Phase 3: reconcile under a brief lock.
 	closed := 0
+	var toClose []*wsConnection
 	mu.Lock()
 	for _, e := range invalid {
 		conns, ok := players[e.playerID]
@@ -1200,8 +1224,7 @@ func revalidateOnce() {
 			fieldToken:    e.token,
 			"source":      "revalidation",
 		}).Info("Closing connection: token not found")
-		_ = wc.writeClose(websocket.ClosePolicyViolation, "token not found")
-		_ = wc.conn.Close()
+		toClose = append(toClose, wc)
 		delete(conns, e.conn)
 		if len(conns) == 0 {
 			delete(players, e.playerID)
@@ -1209,6 +1232,11 @@ func revalidateOnce() {
 		closed++
 	}
 	mu.Unlock()
+
+	for _, wc := range toClose {
+		_ = wc.writeClose(websocket.ClosePolicyViolation, "token not found")
+		_ = wc.conn.Close()
+	}
 
 	// Sweep summary. Only emitted at Warn when something needed attention;
 	// otherwise Debug, so a healthy server doesn't log once per tick.

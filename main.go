@@ -418,6 +418,10 @@ func validateToken(token string, isServer bool) (string, error) {
 // It also increments the active connections metric and flushes any pending messages to the new connection.
 // Returns the wsConnection so the caller can use its serialized write helpers.
 //
+// The limit of maxConnectionsPerPlayer is checked under the same lock that adds
+// the connection, so that parallel connections can not pass it. When the limit
+// is hit, it logs the rejection, closes c itself and returns nil.
+//
 // Not ordered relative to live traffic: the connection is inserted into
 // players (making it visible to publishHandler/broadcastHandler as "online")
 // before flushPendingMessages runs. A /publish call that lands in that
@@ -430,10 +434,22 @@ func validateToken(token string, isServer bool) (string, error) {
 // blocking every other player's publish/broadcast on this one player's
 // queue length; if strict ordering is ever needed, it belongs in the
 // message payload (sequence number/timestamp), not in this lock.
-func registerConnection(playerID string, c *websocket.Conn, token string) *wsConnection {
+func registerConnection(c *websocket.Conn, r *http.Request, ip, token, playerID string) *wsConnection {
 	wc := &wsConnection{conn: c, token: token}
 
 	mu.Lock()
+	if current := len(players[playerID]); current >= maxConnectionsPerPlayer {
+		mu.Unlock()
+		logReject(r, ip, "too_many_connections", logrus.Fields{
+			fieldPlayerID: playerID,
+			fieldToken:    token,
+			"current":     current,
+			"limit":       maxConnectionsPerPlayer,
+		}, "Connection rejected: too many connections")
+		_ = c.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "too many connections"))
+		_ = c.Close()
+		return nil
+	}
 	if players[playerID] == nil {
 		players[playerID] = make(map[*websocket.Conn]*wsConnection)
 	}
@@ -520,7 +536,7 @@ func flushPendingMessages(playerID string, wc *wsConnection) {
 //
 // The work is split across preUpgradeCheck (IP/player rate limits + token
 // validation), sendPostUpgradeReject (the token-related rejections that must
-// complete the upgrade first), checkConnectionLimit, and serveConnection (the
+// complete the upgrade first), registerConnection, and serveConnection (the
 // heartbeat + read loop once a connection is accepted), so this function is
 // just the sequence, not the logic.
 func wsHandler(w http.ResponseWriter, r *http.Request) {
@@ -562,11 +578,10 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !checkConnectionLimit(conn, r, ip, token, playerID) {
+	wc := registerConnection(conn, r, ip, token, playerID)
+	if wc == nil {
 		return
 	}
-
-	wc := registerConnection(playerID, conn, token)
 	defer unregisterConnection(playerID, conn)
 
 	logrus.WithFields(logrus.Fields{
@@ -732,28 +747,6 @@ func sendPostUpgradeReject(conn *websocket.Conn, r *http.Request, ip, token, rea
 
 	_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(spec.closeCode, spec.closeMsg))
 	_ = conn.Close()
-}
-
-// checkConnectionLimit reports whether playerID is under maxConnectionsPerPlayer.
-// On the limit being hit, it logs the rejection and closes conn itself.
-func checkConnectionLimit(conn *websocket.Conn, r *http.Request, ip, token, playerID string) bool {
-	mu.Lock()
-	current := len(players[playerID])
-	mu.Unlock()
-
-	if current < maxConnectionsPerPlayer {
-		return true
-	}
-
-	logReject(r, ip, "too_many_connections", logrus.Fields{
-		fieldPlayerID: playerID,
-		fieldToken:    token,
-		"current":     current,
-		"limit":       maxConnectionsPerPlayer,
-	}, "Connection rejected: too many connections")
-	_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "too many connections"))
-	_ = conn.Close()
-	return false
 }
 
 // serveConnection runs an accepted, registered connection until it closes:

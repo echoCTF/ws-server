@@ -4,7 +4,7 @@
 
 - `../main_test.go` — white-box unit tests (`go test ./...`), next to `main.go` since
   Go test files must share the package. Covers: rate limiter opt-in gating (disabled by
-  default, respects burst once enabled, buckets are per-key), `checkConnectionLimit`,
+  default, respects burst once enabled, buckets are per-key), `registerConnection`,
   the `postUpgradeRejects` table (all three reasons present, `missing_token` excludes the
   token field, the other two include it, per LOGGING.md), `clientIP`'s `-trust-xff`
   behavior, and `validateToken` against a real sqlite DB (valid/invalid/wrong-`is_server`/

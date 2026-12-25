@@ -97,10 +97,10 @@ func TestAllowIP_EnabledDoesNotAffectOtherIPs(t *testing.T) {
 	}
 }
 
-// TestCheckConnectionLimit exercises the real function end-to-end through a
+// TestRegisterConnection_Limit exercises the real function end-to-end through a
 // live websocket upgrade, since it needs a genuine *websocket.Conn to call
 // WriteMessage/Close on in the rejection path.
-func TestCheckConnectionLimit(t *testing.T) {
+func TestRegisterConnection_Limit(t *testing.T) {
 	origMax := maxConnectionsPerPlayer
 	defer func() { maxConnectionsPerPlayer = origMax }()
 	maxConnectionsPerPlayer = 2
@@ -126,8 +126,8 @@ func TestCheckConnectionLimit(t *testing.T) {
 			return
 		}
 		defer c.Close()
-		if ok := checkConnectionLimit(c, r, "127.0.0.1", "tok", "p1"); ok {
-			t.Errorf("expected checkConnectionLimit to report at-capacity (2/2), got ok=true")
+		if wc := registerConnection(c, r, "127.0.0.1", "tok", "p1"); wc != nil {
+			t.Errorf("expected registerConnection to report at-capacity (2/2), got a connection")
 		}
 	}))
 	defer srv.Close()
@@ -157,7 +157,7 @@ func TestCheckConnectionLimit(t *testing.T) {
 	}
 }
 
-func TestCheckConnectionLimit_UnderCapacityAllowed(t *testing.T) {
+func TestRegisterConnection_Limit_UnderCapacityAllowed(t *testing.T) {
 	origMax := maxConnectionsPerPlayer
 	defer func() { maxConnectionsPerPlayer = origMax }()
 	maxConnectionsPerPlayer = 2
@@ -177,8 +177,8 @@ func TestCheckConnectionLimit_UnderCapacityAllowed(t *testing.T) {
 			return
 		}
 		defer c.Close()
-		if ok := checkConnectionLimit(c, r, "127.0.0.1", "tok", "p1"); !ok {
-			t.Errorf("expected checkConnectionLimit to allow (1/2 used), got ok=false")
+		if wc := registerConnection(c, r, "127.0.0.1", "tok", "p1"); wc == nil {
+			t.Errorf("expected registerConnection to allow (1/2 used), got nil")
 		}
 	}))
 	defer srv.Close()
